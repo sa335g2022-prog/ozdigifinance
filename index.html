@@ -1870,11 +1870,166 @@
       }
 
       /*************************************************************************
-       * 5. STATE MANAGEMENT, LOCALSTORAGE PERSISTENCE & SESSION HANDLERS
+       * 5. STATE MANAGEMENT, SUPABASE CLOUD SYNC & LOCALSTORAGE PERSISTENCE
        *************************************************************************/
       let store = null;
       let activeSession = null;
       const memoryStorageFallback = {};
+      const CLOUD_CONFIG_KEY = 'ozdigifinance_supabase_cloud_cfg';
+      const DEFAULT_SUPABASE_URL = 'https://tstvrlcvddjytubnjuch.supabase.co';
+      const DEFAULT_SUPABASE_KEY = 'sb_publishable_d-2hSJebxi8CuU3aSyqj6g_e9la3EiB';
+
+      const cloudSyncState = {
+        url: DEFAULT_SUPABASE_URL,
+        anonKey: DEFAULT_SUPABASE_KEY,
+        enabled: true,
+        status: 'syncing', // 'offline' | 'syncing' | 'connected' | 'error'
+        lastSyncTime: '',
+        pollTimer: null,
+        isPushing: false,
+      };
+
+      function loadCloudConfig() {
+        try {
+          const raw = safeStorageGet(CLOUD_CONFIG_KEY);
+          if (!raw) {
+            cloudSyncState.url = DEFAULT_SUPABASE_URL;
+            cloudSyncState.anonKey = DEFAULT_SUPABASE_KEY;
+            cloudSyncState.enabled = Boolean(DEFAULT_SUPABASE_URL && DEFAULT_SUPABASE_KEY);
+            return;
+          }
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.url && parsed.anonKey) {
+            cloudSyncState.url = parsed.url.trim().replace(/\/+$/, '');
+            cloudSyncState.anonKey = parsed.anonKey.trim();
+            cloudSyncState.enabled = true;
+          }
+        } catch (e) {}
+      }
+
+      function saveCloudConfig(url, anonKey) {
+        const cleanUrl = (url || '').trim().replace(/\/+$/, '');
+        const cleanKey = (anonKey || '').trim();
+        if (!cleanUrl || !cleanKey) {
+          cloudSyncState.url = '';
+          cloudSyncState.anonKey = '';
+          cloudSyncState.enabled = false;
+          cloudSyncState.status = 'offline';
+          stopCloudSyncPolling();
+          safeStorageRemove(CLOUD_CONFIG_KEY);
+          return;
+        }
+        cloudSyncState.url = cleanUrl;
+        cloudSyncState.anonKey = cleanKey;
+        cloudSyncState.enabled = true;
+        safeStorageSet(CLOUD_CONFIG_KEY, JSON.stringify({ url: cleanUrl, anonKey: cleanKey }));
+      }
+
+      async function pushStoreToSupabaseCloud() {
+        if (!cloudSyncState.enabled || !cloudSyncState.url || !cloudSyncState.anonKey || !store) return false;
+        if (cloudSyncState.isPushing) return false;
+        cloudSyncState.isPushing = true;
+        try {
+          const endpoint = `${cloudSyncState.url}/rest/v1/ozfinance_state?on_conflict=id`;
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              apikey: cloudSyncState.anonKey,
+              Authorization: `Bearer ${cloudSyncState.anonKey}`,
+              'Content-Type': 'application/json',
+              Prefer: 'resolution=merge-duplicates,return=minimal',
+            },
+            body: JSON.stringify({
+              id: 'main_db',
+              payload: store,
+              updated_at: new Date().toISOString(),
+            }),
+          });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          cloudSyncState.status = 'connected';
+          cloudSyncState.lastSyncTime = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          return true;
+        } catch (err) {
+          cloudSyncState.status = 'error';
+          console.warn('Cloud push error:', err);
+          return false;
+        } finally {
+          cloudSyncState.isPushing = false;
+        }
+      }
+
+      async function pullStoreFromSupabaseCloud(silent = true) {
+        if (!cloudSyncState.enabled || !cloudSyncState.url || !cloudSyncState.anonKey) return false;
+        try {
+          if (!silent) cloudSyncState.status = 'syncing';
+          const endpoint = `${cloudSyncState.url}/rest/v1/ozfinance_state?id=eq.main_db&select=payload,updated_at`;
+          const res = await fetch(endpoint, {
+            method: 'GET',
+            headers: {
+              apikey: cloudSyncState.anonKey,
+              Authorization: `Bearer ${cloudSyncState.anonKey}`,
+              Accept: 'application/json',
+            },
+          });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const rows = await res.json();
+          cloudSyncState.status = 'connected';
+          cloudSyncState.lastSyncTime = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+          if (Array.isArray(rows) && rows.length > 0 && rows[0].payload) {
+            const remoteStore = rows[0].payload;
+            if (remoteStore && remoteStore.admin && Array.isArray(remoteStore.customers) && Array.isArray(remoteStore.loans)) {
+              const localJson = JSON.stringify(store);
+              const remoteJson = JSON.stringify(remoteStore);
+              if (localJson !== remoteJson) {
+                const prevUnread = getRelevantNotifications().filter((n) => n.unread).length;
+                store = remoteStore;
+                safeStorageSet(STORAGE_KEY, remoteJson);
+                restoreActiveSession();
+                const nextUnread = getRelevantNotifications().filter((n) => n.unread).length;
+                if (nextUnread > prevUnread) {
+                  triggerBellSwing('bell');
+                  showToast('Pembaruan data real-time diterima dari Cloud!', 'info');
+                }
+                // Avoid disrupting active form typing inside open modals
+                const modalHidden = document.getElementById('modal-overlay')?.classList.contains('hidden');
+                if (modalHidden) {
+                  renderApp();
+                } else {
+                  updateHeaderNotificationUI();
+                }
+              }
+              return true;
+            }
+          } else if (store) {
+            // Initialize cloud row with current local store if table is still empty
+            await pushStoreToSupabaseCloud();
+            return true;
+          }
+          return false;
+        } catch (err) {
+          cloudSyncState.status = 'error';
+          if (!silent) {
+            showToast('Gagal terhubung ke Supabase: ' + (err.message || 'Periksa URL/Key & SQL Table'), 'danger');
+          }
+          return false;
+        }
+      }
+
+      function startCloudSyncPolling() {
+        stopCloudSyncPolling();
+        if (!cloudSyncState.enabled) return;
+        cloudSyncState.pollTimer = setInterval(() => {
+          pullStoreFromSupabaseCloud(true);
+        }, 5000);
+      }
+
+      function stopCloudSyncPolling() {
+        if (cloudSyncState.pollTimer) {
+          clearInterval(cloudSyncState.pollTimer);
+          cloudSyncState.pollTimer = null;
+        }
+      }
 
       function safeStorageGet(key) {
         try {
@@ -1968,6 +2123,9 @@
         try {
           safeStorageSet(STORAGE_KEY, JSON.stringify(store));
         } catch (e) {}
+        if (cloudSyncState.enabled) {
+          pushStoreToSupabaseCloud();
+        }
       }
 
       function saveActiveSession(accountObj) {
@@ -5164,6 +5322,46 @@
 
             <!-- Backup & Restore Data -->
             <section class="bg-white rounded-3xl p-4 sm:p-5 shadow-card-soft border border-slate-200/80 space-y-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <h3 class="font-bold text-sm text-slate-900">Sinkronisasi Cloud Real-Time (Supabase)</h3>
+                  <p class="text-[11px] text-slate-500">Hubungkan HP Admin & HP Nasabah secara real-time</p>
+                </div>
+                <span class="px-2 py-0.5 rounded-lg font-mono text-[10px] font-bold ${
+                  cloudSyncState.status === 'connected'
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : cloudSyncState.status === 'error'
+                      ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                      : 'bg-slate-100 text-slate-600'
+                }">
+                  ${
+                    cloudSyncState.status === 'connected'
+                      ? '● Cloud Aktif'
+                      : cloudSyncState.status === 'error'
+                        ? '✕ Gagal Koneksi'
+                        : '○ Lokal Saja'
+                  }
+                </span>
+              </div>
+              <button
+                type="button"
+                onclick="openCloudSyncSetupModal()"
+                class="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs transition flex items-center justify-center gap-1.5"
+              >
+                ☁️ Konfigurasi Database Cloud (Supabase)
+              </button>
+              ${
+                cloudSyncState.enabled
+                  ? `<div class="flex items-center justify-between text-[10px] text-slate-500 px-1">
+                      <span>Sinkron terakhir: ${cloudSyncState.lastSyncTime || '-'}</span>
+                      <button type="button" onclick="pullStoreFromSupabaseCloud(false)" class="font-bold text-blue-700 hover:underline">↻ Sinkron Sekarang</button>
+                    </div>`
+                  : ''
+              }
+            </section>
+
+            <!-- Backup & Restore Data -->
+            <section class="bg-white rounded-3xl p-4 sm:p-5 shadow-card-soft border border-slate-200/80 space-y-2.5">
               <div>
                 <h3 class="font-bold text-sm text-slate-900">Cadangan & Pemulihan Data (JSON)</h3>
                 <p class="text-[11px] text-slate-500">Simpan atau pulihkan seluruh data nasabah & kontrak</p>
@@ -5388,6 +5586,129 @@
         persistStoreToLocalStorage();
         playChime('success');
         showToast('Data dikembalikan ke Spreadsheet TAGIHAN PAYLATER awal!', 'success');
+        renderApp();
+      }
+
+      const SUPABASE_SETUP_SQL = `create table if not exists public.ozfinance_state (
+  id text primary key,
+  payload jsonb not null,
+  updated_at timestamptz default now()
+);
+
+alter table public.ozfinance_state enable row level security;
+
+create policy "Allow public read write ozfinance"
+  on public.ozfinance_state
+  for all
+  using (true)
+  with check (true);`;
+
+      function openCloudSyncSetupModal() {
+        openModal(
+          'Hubungkan Database Cloud (Supabase)',
+          `
+          <div class="space-y-3">
+            <div class="p-3 rounded-2xl bg-blue-50 border border-blue-200 text-[11px] text-blue-950 space-y-1.5 leading-relaxed">
+              <p class="font-bold">Langkah 1 — Buat Proyek & Tabel di Supabase (Gratis):</p>
+              <p>1. Buka <strong>supabase.com</strong> → buat proyek baru → masuk menu <strong>SQL Editor</strong>.</p>
+              <p>2. Salin & jalankan perintah SQL berikut untuk membuat tabel sinkronisasi:</p>
+            </div>
+
+            <div class="relative">
+              <textarea
+                id="supabase-sql-snippet"
+                readonly
+                rows="6"
+                class="w-full p-2.5 rounded-xl bg-slate-900 text-emerald-300 font-mono text-[10px]"
+              >${escapeHtml(SUPABASE_SETUP_SQL)}</textarea>
+              <button
+                type="button"
+                onclick="copySupabaseSqlSnippet()"
+                class="mt-1.5 w-full py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-[11px]"
+              >
+                📋 Salin Kode SQL Tabel Supabase
+              </button>
+            </div>
+
+            <form onsubmit="handleSaveCloudSyncConfig(event)" class="space-y-2.5 pt-1 border-t border-slate-100">
+              <p class="font-bold text-xs text-slate-900">Langkah 2 — Masukkan API Credentials Proyek Anda:</p>
+              <div>
+                <label class="block text-[11px] font-bold text-slate-700 mb-1">Project URL (Settings → API)</label>
+                <input
+                  id="cloud-sb-url"
+                  type="url"
+                  value="${escapeHtml(cloudSyncState.url)}"
+                  placeholder="https://xxxxxxxxxxxx.supabase.co"
+                  class="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono text-[11px]"
+                />
+              </div>
+              <div>
+                <label class="block text-[11px] font-bold text-slate-700 mb-1">Anon / Public API Key</label>
+                <input
+                  id="cloud-sb-key"
+                  type="text"
+                  value="${escapeHtml(cloudSyncState.anonKey)}"
+                  placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..."
+                  class="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono text-[11px]"
+                />
+              </div>
+              <div class="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="submit"
+                  class="py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs"
+                >
+                  ✓ Simpan & Hubungkan
+                </button>
+                <button
+                  type="button"
+                  onclick="disconnectCloudSync()"
+                  class="py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs"
+                >
+                  Putuskan Cloud
+                </button>
+              </div>
+            </form>
+          </div>
+        `
+        );
+      }
+
+      function copySupabaseSqlSnippet() {
+        const el = document.getElementById('supabase-sql-snippet');
+        if (!el) return;
+        el.select();
+        try {
+          document.execCommand('copy');
+          showToast('Kode SQL berhasil disalin! Jalankan di SQL Editor Supabase.', 'success');
+        } catch (e) {
+          showToast('Silakan salin manual teks SQL di atas.', 'info');
+        }
+      }
+
+      async function handleSaveCloudSyncConfig(e) {
+        e.preventDefault();
+        const url = document.getElementById('cloud-sb-url')?.value || '';
+        const key = document.getElementById('cloud-sb-key')?.value || '';
+        if (!url.trim() || !key.trim()) {
+          showToast('Masukkan Project URL dan Anon API Key Supabase.', 'warning');
+          return;
+        }
+        saveCloudConfig(url, key);
+        showToast('Menghubungkan ke Supabase Cloud...', 'info');
+        const ok = await pullStoreFromSupabaseCloud(false);
+        if (ok) {
+          startCloudSyncPolling();
+          closeModal();
+          playChime('success');
+          showToast('Terhubung! Data Admin & Nasabah kini sinkron real-time.', 'success');
+          renderApp();
+        }
+      }
+
+      function disconnectCloudSync() {
+        saveCloudConfig('', '');
+        closeModal();
+        showToast('Koneksi Cloud diputuskan. Beralih ke penyimpanan lokal.', 'neutral');
         renderApp();
       }
 
@@ -6220,6 +6541,7 @@
           initSavedTheme();
           initBrandTitle();
           initEdgeSwipeGestures();
+          loadCloudConfig();
 
           const existingStore = loadStoreFromLocalStorage();
           if (existingStore) {
@@ -6551,6 +6873,11 @@
 
           restoreActiveSession();
           renderApp();
+
+          if (cloudSyncState.enabled) {
+            await pullStoreFromSupabaseCloud(true);
+            startCloudSyncPolling();
+          }
 
           const modalOverlay = document.getElementById('modal-overlay');
           if (modalOverlay) {
