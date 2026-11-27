@@ -1922,7 +1922,20 @@
         cloudSyncState.url = cleanUrl;
         cloudSyncState.anonKey = cleanKey;
         cloudSyncState.enabled = true;
+        cloudSyncState.status = 'syncing';
         safeStorageSet(CLOUD_CONFIG_KEY, JSON.stringify({ url: cleanUrl, anonKey: cleanKey }));
+      }
+
+      function buildSupabaseHeaders(extraHeaders = {}) {
+        const key = (cloudSyncState.anonKey || '').trim();
+        const headers = {
+          apikey: key,
+          ...extraHeaders,
+        };
+        if (key && !key.startsWith('sb_publishable_')) {
+          headers.Authorization = `Bearer ${key}`;
+        }
+        return headers;
       }
 
       async function pushStoreToSupabaseCloud() {
@@ -1933,12 +1946,10 @@
           const endpoint = `${cloudSyncState.url}/rest/v1/ozfinance_state?on_conflict=id`;
           const res = await fetch(endpoint, {
             method: 'POST',
-            headers: {
-              apikey: cloudSyncState.anonKey,
-              Authorization: `Bearer ${cloudSyncState.anonKey}`,
+            headers: buildSupabaseHeaders({
               'Content-Type': 'application/json',
               Prefer: 'resolution=merge-duplicates,return=minimal',
-            },
+            }),
             body: JSON.stringify({
               id: 'main_db',
               payload: store,
@@ -1965,11 +1976,9 @@
           const endpoint = `${cloudSyncState.url}/rest/v1/ozfinance_state?id=eq.main_db&select=payload,updated_at`;
           const res = await fetch(endpoint, {
             method: 'GET',
-            headers: {
-              apikey: cloudSyncState.anonKey,
-              Authorization: `Bearer ${cloudSyncState.anonKey}`,
+            headers: buildSupabaseHeaders({
               Accept: 'application/json',
-            },
+            }),
           });
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const rows = await res.json();
